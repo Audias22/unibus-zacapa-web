@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>UniBus Zacapa — Operación</title>
+<style>
+  body{font-family:system-ui,Segoe UI,Roboto,Arial,sans-serif;max-width:980px;margin:24px auto;padding:0 16px}
+  h1{margin:0 0 8px} .tag{display:inline-block;background:#eef;padding:2px 8px;border-radius:999px;margin-left:8px}
+  fieldset{border:1px solid #ddd;border-radius:12px;margin:16px 0;padding:12px}
+  label{display:block;margin:8px 0 4px} input,select,button{padding:10px;font-size:16px}
+  table{width:100%;border-collapse:collapse;margin-top:12px} th,td{border-bottom:1px solid #eee;padding:8px;text-align:left}
+  .row{display:grid;grid-template-columns:1fr 1fr;gap:12px} .actions{display:flex;gap:8px;align-items:center}
+  .muted{color:#666}
+</style>
+
+<h1>UniBus Zacapa <span class="tag">MVP</span></h1>
+<p class="muted">Registrar <b>reservas</b> del sábado vigente y <b>marcar pagos</b> (Q20/Q40).</p>
+
+<!-- Acceso -->
+<fieldset id="authBox">
+  <legend>Acceso</legend>
+  <div class="row">
+    <div><label>Email</label><input id="email" type="email" placeholder="admin@ejemplo.com" /></div>
+    <div><label>Contraseña</label><input id="pass" type="password" placeholder="******" /></div>
+  </div>
+  <div class="actions">
+    <button id="btnLogin">Iniciar sesión</button>
+    <button id="btnLogout" style="display:none">Cerrar sesión</button>
+    <span id="who" class="muted"></span>
+  </div>
+</fieldset>
+
+<!-- Formulario de reserva -->
+<fieldset id="formBox" style="display:none">
+  <legend>Nueva reserva — <span id="jornadaLabel"></span></legend>
+  <div class="row">
+    <div><label>Nombre</label><input id="nombre" /></div>
+    <div><label>Teléfono</label><input id="telefono" /></div>
+  </div>
+  <div class="row">
+    <div><label>Universidad</label><input id="universidad" /></div>
+    <div>
+      <label>Bus (ruta)</label>
+      <select id="bus">
+        <option value="A">A — San Vicente → Cabañas → Zacapa</option>
+        <option value="B">B — San Vicente → Huite → Zacapa</option>
+      </select>
+    </div>
+  </div>
+  <div class="row">
+    <div>
+      <label>Tipo de viaje</label>
+      <select id="tipo">
+        <option value="IDA_VUELTA_16">Ida y vuelta 4:00 pm</option>
+        <option value="IDA_VUELTA_17_30">Ida y vuelta 5:30 pm</option>
+        <option value="SOLO_IDA">Solo ida</option>
+        <option value="SOLO_VUELTA_16">Solo vuelta 4:00 pm</option>
+        <option value="SOLO_VUELTA_17_30">Solo vuelta 5:30 pm</option>
+      </select>
+    </div>
+    <div>
+      <label>Parada</label>
+      <input id="parada" placeholder="San Vicente / Cabañas / Huite / Univ." />
+    </div>
+  </div>
+  <div class="actions">
+    <button id="btnGuardar">Guardar reserva</button>
+    <span id="precioLabel" class="muted"></span>
+  </div>
+</fieldset>
+
+<!-- Lista -->
+<fieldset id="listBox" style="display:none">
+  <legend>Lista de pasajeros — <span id="jornadaLabel2"></span></legend>
+  <div class="muted">Totales: <span id="totales"></span></div>
+  <table>
+    <thead>
+      <tr><th>#</th><th>Nombre</th><th>Univ.</th><th>Bus</th><th>Tipo</th><th>Precio</th><th>Pagó</th></tr>
+    </thead>
+    <tbody id="tbody"></tbody>
+  </table>
+</fieldset>
+
+<!-- 1) Cargar Firebase -->
+<script type="module" src="./firebase-init.js"></script>
+
+<!-- 2) Lógica de la página (usa lo de firebase-init.js) -->
+<script type="module">
+  import { signInWithEmailAndPassword, signOut, onAuthStateChanged }
+    from "https://www.gstatic.com/firebasejs/10.12.4/firebase-auth.js";
+  import {
+    collection, addDoc, serverTimestamp, onSnapshot,
+    query, where, orderBy, doc, updateDoc
+  } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-firestore.js";
+
+  const { auth, db } = window.__firebase;
+
+  // ---- Sábado vigente y precio ----
+  const ymd = d => new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,10);
+  function sabadoVigente(base=new Date()){
+    const d = new Date(base); d.setHours(0,0,0,0);
+    const w = d.getDay();           // 0=dom ... 6=sáb
+    const diff = w===6 ? 0 : (6 - w + 7) % 7;
+    d.setDate(d.getDate() + diff);  // próximo sábado (o hoy si es sábado)
+    return d;
+  }
+  const precioPorTipo = t => (t.startsWith("IDA_VUELTA") ? 40 : 20);
+  const JORNADA = ymd(sabadoVigente());
+
+  document.getElementById("jornadaLabel").textContent  = JORNADA;
+  document.getElementById("jornadaLabel2").textContent = JORNADA;
+  const tipoSel = document.getElementById("tipo");
+  const precioLabel = document.getElementById("precioLabel");
+  const syncPrecio = () => precioLabel.textContent = "Precio sugerido: Q" + precioPorTipo(tipoSel.value) + ".00";
+  tipoSel.addEventListener("change", syncPrecio); syncPrecio();
+
+  // ---- Auth ----
+  const email = document.getElementById("email");
+  const pass  = document.getElementById("pass");
+  const who   = document.getElementById("who");
+  const btnLogin  = document.getElementById("btnLogin");
+  const btnLogout = document.getElementById("btnLogout");
+  const formBox = document.getElementById("formBox");
+  const listBox = document.getElementById("listBox");
+
+  btnLogin.onclick = async () => {
+    await signInWithEmailAndPassword(auth, email.value, pass.value);
+  };
+  btnLogout.onclick = () => signOut(auth);
+
+  onAuthStateChanged(auth, (u) => {
+    const logged = !!u;
+    document.getElementById("authBox").style.opacity = logged ? 0.6 : 1;
+    btnLogin.style.display  = logged ? "none" : "inline-block";
+    btnLogout.style.display = logged ? "inline-block" : "none";
+    who.textContent = logged ? ("Conectado: " + (u.email || u.uid)) : "Sin sesión";
+    formBox.style.display = logged ? "block" : "none";
+    listBox.style.display = logged ? "block" : "none";
+  });
+
+  // ---- Guardar reserva ----
+  document.getElementById("btnGuardar").onclick = async () => {
+    const data = {
+      jornadaId: JORNADA,
+      nombre: document.getElementById("nombre").value.trim(),
+      telefono: document.getElementById("telefono").value.trim(),
+      universidad: document.getElementById("universidad").value.trim(),
+      bus: document.getElementById("bus").value,
+      tipo: document.getElementById("tipo").value,
+      parada: document.getElementById("parada").value.trim(),
+      precio: precioPorTipo(document.getElementById("tipo").value),
+      pago: false,
+      creadoEn: serverTimestamp()
+    };
+    if(!data.nombre){ alert("Nombre es obligatorio"); return; }
+    await addDoc(collection(db, "reservas"), data);
+    document.getElementById("nombre").value="";
+    document.getElementById("telefono").value="";
+    document.getElementById("universidad").value="";
+    document.getElementById("parada").value="";
+  };
+
+  // ---- Listado y marcar pago ----
+  const tbody = document.getElementById("tbody");
+  const q = query(
+    collection(db, "reservas"),
+    where("jornadaId","==", JORNADA),
+    orderBy("creadoEn","asc")
+  );
+
+  onSnapshot(q, (snap) => {
+    tbody.innerHTML = "";
+    let i=0, rec=0, pend=0;
+    snap.forEach(docu => {
+      const r = docu.data(); i++;
+      if(r.pago) rec += Number(r.precio||0); else pend += Number(r.precio||0);
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td>${i}</td>
+        <td>${r.nombre||""}</td>
+        <td>${r.universidad||""}</td>
+        <td>${r.bus}</td>
+        <td>${r.tipo.replaceAll("_"," ").toLowerCase()}</td>
+        <td>Q${r.precio}.00</td>
+        <td><input type="checkbox" ${r.pago?"checked":""}></td>`;
+      const chk = tr.querySelector("input[type=checkbox]");
+      chk.addEventListener("change", async () => {
+        await updateDoc(doc(window.__firebase.db, "reservas", docu.id), { pago: chk.checked });
+      });
+      tbody.appendChild(tr);
+    });
+    document.getElementById("totales").textContent =
+      `Recaudado: Q${rec}.00 · Pendiente: Q${pend}.00 · Registros: ${i}`;
+  });
+</script>
+</html>
